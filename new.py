@@ -1,433 +1,542 @@
 import streamlit as st
 import sqlite3
-import pandas as pd
-from datetime import datetime
 import hashlib
+import base64
+from datetime import datetime
+import pandas as pd
 
-# ----------------------------------------------------
-# 1. DATABASE INITIALIZATION & CONFIGURATION
-# ----------------------------------------------------
-DB_NAME = "local_learning_tracker.db"
-
-def get_db_connection():
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-def init_db():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    # Create tables
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password TEXT NOT NULL,
-            role TEXT NOT NULL
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS videos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            url TEXT NOT NULL,
-            description TEXT,
-            task_desc TEXT,
-            date_added TEXT
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS submissions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            video_id INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            submission_text TEXT,
-            timestamp TEXT,
-            FOREIGN KEY(video_id) REFERENCES videos(id)
-        )
-    ''')
-    
-    # Insert default admin account if not exists
-    cursor.execute("SELECT * FROM users WHERE username = 'admin'")
-    if not cursor.fetchone():
-        # NOTE: Using SHA256 hashing for improved security over plain text
-        hashed_admin_password = hashlib.sha256("adminpassword".encode()).hexdigest()
-        cursor.execute(
-            "INSERT INTO users (username, password, role) VALUES (?, ?, ?)",
-            ("admin", hashed_admin_password, "admin")
-        )
-    
-    conn.commit()
-    conn.close()
-
-init_db()
-
-# ----------------------------------------------------
-# 2. SESSION STATE & STREAMLIT SETUP
-# ----------------------------------------------------
+# মোবাইলের জন্য রেসপনসিভ পেজ কনফিগারেশন
 st.set_page_config(
-    page_title="Shared Learning Group Portal",
-    page_icon="🎓",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    page_title="PySquad Hub",
+    page_icon="🐍",
+    layout="centered",
+    initial_sidebar_state="collapsed"
 )
 
-# Initialize Session State Variables
-if 'logged_in' not in st.session_state:
-    st.session_state['logged_in'] = False
-if 'username' not in st.session_state:
-    st.session_state['username'] = None
-if 'role' not in st.session_state:
-    st.session_state['role'] = 'Student'
-if 'theater_mode' not in st.session_state:
-    st.session_state['theater_mode'] = False
-
-# JavaScript Frontend Workaround to synchronize local session tracking
-# It reads/writes to session storage to help preserve simple app states during hot reloads
-js_sync_script = """
-<script>
-    if (!sessionStorage.getItem('sync_initialized')) {
-        sessionStorage.setItem('sync_initialized', 'true');
-        console.log("Local browser tracking synced with SQLite server backend.");
-    }
-</script>
-"""
-st.markdown(js_sync_script, unsafe_allow_html=True)
-
-# Custom Global Styling
+# মডার্ন ডার্ক থিম সিএসএস (মোবাইল ফ্রেন্ডলি ডিজাইন)
 st.markdown("""
 <style>
-    .reportview-container .main .block-container{ max-width: 1200px; }
-    .stButton>button { width: 100%; border-radius: 6px; }
-    .card {
-        padding: 20px;
-        border-radius: 10px;
-        background-color: #f0f2f6;
-        margin-bottom: 15px;
-        border-left: 5px solid #ff4b4b;
+    /* স্ট্রিমলিটের ডিফল্ট হেডার-ফুটার হাইড করার জন্য */
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header {visibility: hidden;}
+    
+    /* ব্যাকগ্রাউন্ড ও টেক্সট কালার */
+    .stApp {
+        background-color: #0d1117;
+        color: #c9d1d9;
     }
-    html [data-testid="stMetricContainer"] {
-        background-color: #f9f9f9;
-        border: 1px solid #e6e6e6;
-        padding: 10px;
-        border-radius: 8px;
+    
+    /* কার্ড ডিজাইন */
+    .card {
+        background-color: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 16px;
+        padding: 20px;
+        margin-bottom: 25px;
+        box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+    }
+    
+    /* টাইটেল এবং ব্যাজ স্টাইল */
+    .app-title {
+        font-size: 2.2rem;
+        font-weight: 800;
+        color: #58a6ff;
+        text-align: center;
+        margin-bottom: 5px;
+        font-family: 'Inter', sans-serif;
+    }
+    .app-subtitle {
+        font-size: 1rem;
+        color: #8b949e;
+        text-align: center;
+        margin-bottom: 25px;
+    }
+    .badge {
+        padding: 4px 10px;
+        border-radius: 12px;
+        font-size: 0.8rem;
+        font-weight: bold;
+        display: inline-block;
+    }
+    
+    /* বাটনের মডার্ন স্টাইল */
+    div.stButton > button {
+        background-color: #21262d !important;
+        color: #c9d1d9 !important;
+        border: 1px solid #30363d !important;
+        border-radius: 8px !important;
+        width: 100% !important;
+        padding: 10px 20px !important;
+        font-weight: 600 !important;
+        transition: all 0.3s ease;
+    }
+    div.stButton > button:hover {
+        background-color: #58a6ff !important;
+        color: #0d1117 !important;
     }
 </style>
 """, unsafe_allow_html=True)
 
-# ----------------------------------------------------
-# 3. HELPER AUTHENTICATION FUNCTIONS
-# ----------------------------------------------------
-def hash_pass(password):
-    return hashlib.sha256(password.encode()).hexdigest()
+# ----------------- ডাটাবেজ ইউটিলিটি -----------------
+DB_FILE = "learning_tracker.db"
 
-def verify_user(username, password):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT role FROM users WHERE username = ? AND password = ?", (username, hash_pass(password)))
-    user = cursor.fetchone()
-    conn.close()
-    return user if user else None
+def get_db_connection():
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
 
-def register_new_user(username, password):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute(
-            "INSERT INTO users (username, password, role) VALUES (?, ?, ?)",
-            (username, hash_pass(password), "Student")
-        )
-        conn.commit()
-        success = True
-    except sqlite3.IntegrityError:
-        success = False
-    conn.close()
-    return success
-
-# ----------------------------------------------------
-# 4. PAGE IMPLEMENTATIONS
-# ----------------------------------------------------
-
-# --- PAGE 1: LOGIN & REGISTRATION ---
-def show_login_page():
-    st.title("🎓 Shared Learning Group Portal")
-    st.subheader("Welcome! Please log in or register to access the study materials.")
-    
-    tab1, tab2 = st.tabs(["🔑 Sign In", "📝 Create Account"])
-    
-    with tab1:
-        with st.form("login_form"):
-            username = st.text_input("Username").strip()
-            password = st.text_input("Password", type="password")
-            submit_login = st.form_submit_button("Log In")
-            
-            if submit_login:
-                if username and password:
-                    user_data = verify_user(username, password)
-                    if user_data:
-                        st.session_state['logged_in'] = True
-                        st.session_state['username'] = username
-                        st.session_state['role'] = user_data['role']
-                        st.success(f"Welcome back, {username}!")
-                        st.rerun()
-                    else:
-                        st.error("Invalid Username or Password.")
-                else:
-                    st.warning("Please fill out all fields.")
-                    
-    with tab2:
-        with st.form("register_form"):
-            new_username = st.text_input("Choose Username").strip()
-            new_password = st.text_input("Choose Password", type="password")
-            confirm_password = st.text_input("Confirm Password", type="password")
-            submit_register = st.form_submit_button("Register")
-            
-            if submit_register:
-                if not new_username or not new_password:
-                    st.error("Fields cannot be empty.")
-                elif new_password != confirm_password:
-                    st.error("Passwords do not match.")
-                else:
-                    if register_new_user(new_username, new_password):
-                        st.success("Account successfully created! Please switch to the Sign In tab.")
-                    else:
-                        st.error("Username already taken. Choose another one.")
-
-# --- PAGE 2: DASHBOARD / VIDEO PORTAL ---
-def show_dashboard_page():
-    st.title("📺 Learning Hub & Assignment Desk")
-    
-    # Theater / Full-Screen Mode Logic Toggle
-    col_mode, _ = st.columns([3, 7])
-    with col_mode:
-        if st.checkbox("🎭 Toggle Full-Screen / Theater Mode Focus", value=st.session_state['theater_mode']):
-            st.session_state['theater_mode'] = True
-            # Custom Injection to widen content view container natively for fluid layout scaling
-            st.markdown("""
-            <style>
-                [data-testid="stAppViewBlockContainer"] { max-width: 100% !important; padding-left: 2rem !important; padding-right: 2rem !important; }
-            </style>
-            """, unsafe_allow_html=True)
-        else:
-            st.session_state['theater_mode'] = False
-            
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM videos ORDER BY id DESC")
-    videos = cursor.fetchall()
-    
-    if not videos:
-        st.info("No learning modules or videos found. Check back later or contact your admin!")
-        conn.close()
-        return
-
-    st.write("### Available Modules")
-    for video in videos:
-        # Styled module card container
-        st.markdown(f"""
-        <div class="card">
-            <h3>🎥 {video['title']}</h3>
-            <p><b>Description:</b> {video['description']}</p>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        # Fluid Responsive Video Block Layout
-        # Employs specific width ratios dependent upon distraction-free state
-        v_col1, v_col2 = st.columns([1, 1]) if not st.session_state['theater_mode'] else st.columns([1, 0.01])
-        
-        with v_col1:
-            try:
-                st.video(video['url'])
-            except Exception:
-                st.error("Could not play video link format. Ensure it is a valid YouTube or direct streaming URL.")
-                
-        with v_col2 if not st.session_state['theater_mode'] else st.container():
-            st.info(f"📋 **Assigned Task:** {video['task_desc']}")
-            
-            # Fetch existing status of current student submission
-            cursor.execute(
-                "SELECT * FROM submissions WHERE username = ? AND video_id = ?", 
-                (st.session_state['username'], video['id'])
+def init_db():
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        # ইউজার টেবিল
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                password TEXT NOT NULL,
+                role TEXT NOT NULL
             )
-            existing_sub = cursor.fetchone()
-            
-            if existing_sub:
-                st.success(f"✅ Submitted on: `{existing_sub['timestamp']}`")
-                st.write(f"**Your submission text/link:** {existing_sub['submission_text']}")
-            
-            # Submission Workspace Context Form
-            with st.expander("📬 Submit / Update Your Assignment Work", expanded=(not existing_sub)):
-                with st.form(key=f"sub_form_{video['id']}"):
-                    sub_text = st.text_area("Paste code repository link, GitHub workspace link, or response notes:", 
-                                            value=(existing_sub['submission_text'] if existing_sub else ""))
-                    submit_task = st.form_submit_button("Upload Submission")
-                    
-                    if submit_task:
-                        if sub_text.strip() == "":
-                            st.error("Submission text or link cannot be blank.")
-                        else:
-                            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            if existing_sub:
-                                cursor.execute(
-                                    "UPDATE submissions SET submission_text = ?, timestamp = ? WHERE username = ? AND video_id = ?",
-                                    (sub_text, now, st.session_state['username'], video['id'])
-                                )
-                            else:
-                                cursor.execute(
-                                    "INSERT INTO submissions (username, video_id, status, submission_text, timestamp) VALUES (?, ?, ?, ?, ?)",
-                                    (st.session_state['username'], video['id'], "Completed", sub_text, now)
-                                )
-                            conn.commit()
-                            st.success("Assignment saved successfully!")
-                            st.rerun()
-        st.markdown("---")
-    conn.close()
-
-# --- PAGE 3: PROGRESS TRACKER & LEADERBOARD ---
-def show_progress_page():
-    st.title("📊 Class Progress Tracker & Open Board")
-    
-    conn = get_db_connection()
-    
-    # Get standard metrics elements
-    total_users = pd.read_sql_query("SELECT COUNT(*) as count FROM users WHERE role = 'Student'", conn)['count'][0]
-    total_tasks = pd.read_sql_query("SELECT COUNT(*) as count FROM videos", conn)['count'][0]
-    
-    m_col1, m_col2 = st.columns(2)
-    m_col1.metric("Registered Group Students", total_users)
-    m_col2.metric("Total Core Assigned Tasks", total_tasks)
-    
-    st.write("---")
-    st.subheader("⚠️ Missing Tasks Dashboard")
-    
-    # Analytical processing logic to match students against items they have not complete
-    users_df = pd.read_sql_query("SELECT username FROM users WHERE role = 'Student'", conn)
-    videos_df = pd.read_sql_query("SELECT id, title FROM videos", conn)
-    submissions_df = pd.read_sql_query("SELECT username, video_id FROM submissions", conn)
-    
-    missing_data = []
-    
-    for _, user_row in users_df.iterrows():
-        user = user_row['username']
-        # Filter all submissions by this explicit user
-        user_subs = submissions_df[submissions_df['username'] == user]['video_id'].tolist()
+        """)
+        # ভিডিও ও টাস্ক টেবিল
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS videos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                task_desc TEXT,
+                date_added TEXT NOT NULL
+            )
+        """)
+        # ভিডিও ভিউ ট্র্যাকিং টেবিল
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS views (
+                username TEXT,
+                video_id INTEGER,
+                viewed_at TEXT,
+                PRIMARY KEY (username, video_id)
+            )
+        """)
+        # টাস্ক সাবমিশন টেবিল
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT,
+                video_id INTEGER,
+                screenshot TEXT, -- Base64 ফরম্যাটে ছবি
+                submitted_at TEXT,
+                FOREIGN KEY (video_id) REFERENCES videos(id)
+            )
+        """)
+        # রিলোড ট্র্যাকিং এর জন্য সেশন টেবিল
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                username TEXT,
+                token TEXT PRIMARY KEY,
+                created_at TEXT
+            )
+        """)
         
-        missing_tasks = []
-        completed_count = 0
-        for _, vid_row in videos_df.iterrows():
-            if vid_row['id'] not in user_subs:
-                missing_tasks.append(vid_row['title'])
+        # ডিফল্ট অ্যাডমিন অ্যাকাউন্ট তৈরি
+        admin_pass_hash = hashlib.sha256("Touhidul#20".encode()).hexdigest()
+        cursor.execute("SELECT * FROM users WHERE username = 'admin'")
+        if not cursor.fetchone():
+            cursor.execute("INSERT INTO users (username, password, role) VALUES (?, ?, ?)", 
+                           ("admin", admin_pass_hash, "admin"))
+        conn.commit()
+
+init_db()
+
+# ভিডিও লিংক প্রসেস করার ফাংশন (যা স্ট্রিমলিট প্লেয়ার ও মোবাইলের জন্য সেরা)
+def get_playable_url(url):
+    if "youtu.be/" in url:
+        video_id = url.split("youtu.be/")[1].split("?")[0]
+        return f"https://www.youtube.com/watch?v={video_id}"
+    elif "youtube.com/watch" in url:
+        return url
+    elif "youtube.com/embed/" in url:
+        video_id = url.split("embed/")[1].split("?")[0]
+        return f"https://www.youtube.com/watch?v={video_id}"
+    elif "drive.google.com" in url:
+        # ড্রাইভ লিংকের জন্য ডাইরেক্ট স্ট্রিম লিংক বের করা
+        try:
+            if "/file/d/" in url:
+                file_id = url.split("/file/d/")[1].split("/")[0]
+            elif "id=" in url:
+                file_id = url.split("id=")[1].split("&")[0]
             else:
-                completed_count += 1
-                
-        missing_str = ", ".join(missing_tasks) if missing_tasks else "🎉 All Tasks Completed!"
-        missing_data.append({
-            "Student": user,
-            "Completed Tasks Count": f"{completed_count} / {total_tasks}",
-            "Missing Assignments": missing_str
-        })
-        
-    if missing_data:
-        st.table(pd.DataFrame(missing_data))
-    else:
-        st.info("No metrics tracking data found.")
-        
-    st.write("---")
-    st.subheader("📂 Public Repository Submissions Flow")
-    all_subs_df = pd.read_sql_query("""
-        SELECT s.username, v.title as video_title, s.submission_text, s.timestamp 
-        FROM submissions s 
-        JOIN videos v ON s.video_id = v.id 
-        ORDER BY s.timestamp DESC
-    """, conn)
-    
-    if not all_subs_df.empty:
-        st.dataframe(all_subs_df, use_container_width=True)
-    else:
-        st.info("No assignment work has been shared publicly yet.")
-        
-    conn.close()
+                return url
+            return f"https://docs.google.com/uc?api=viewer&id={file_id}"
+        except Exception:
+            return url
+    return url
 
-# --- PAGE 4: ADMIN PANEL ---
-def show_admin_page():
-    st.title("⚙️ Admin Resource Console")
-    
-    if st.session_state['role'] != 'admin':
-        st.error("Access Denied: You do not have permission to view this administration utility dashboard.")
-        return
-        
-    tab1, tab2 = st.tabs(["🚀 Broadcast New Module", "👥 Student Database Directory"])
-    
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    with tab1:
-        st.write("### Create New Course Assignment Entry")
-        with st.form("new_video_form"):
-            v_title = st.text_input("Video Lesson Title")
-            v_url = st.text_input("Video Stream URL (YouTube Link / Public File share Link)")
-            v_desc = st.text_area("Lesson Learning Description")
-            v_task = st.text_area("Assignment Instructions / Challenge Criteria")
+# আপলোড করা ছবিকে Base64 টেক্সটে রূপান্তর
+def file_to_base64(uploaded_file):
+    if uploaded_file is not None:
+        file_bytes = uploaded_file.read()
+        return base64.b64encode(file_bytes).decode("utf-8")
+    return None
+
+# সেশন স্টেট ইনিশিয়ালাইজেশন
+if "logged_in" not in st.session_state:
+    st.session_state.logged_in = False
+    st.session_state.username = None
+    st.session_state.role = None
+if "current_tab" not in st.session_state:
+    st.session_state.current_tab = "Home"
+
+# অটো-লগইন প্রসেস (যদি ব্রাউজার লিংকে session_token থাকে)
+if not st.session_state.logged_in:
+    query_params = st.query_params
+    if "session_token" in query_params:
+        token = query_params["session_token"]
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT s.username, u.role FROM sessions s 
+                JOIN users u ON s.username = u.username 
+                WHERE s.token = ?
+            """, (token,))
+            session_record = cursor.fetchone()
+            if session_record:
+                st.session_state.logged_in = True
+                st.session_state.username = session_record["username"]
+                st.session_state.role = session_record["role"]
+            else:
+                # অবৈধ টোকেন হলে রিমুভ করা
+                st.query_params.pop("session_token", None)
+
+def login_user(username, password):
+    hashed_pw = hashlib.sha256(password.encode()).hexdigest()
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users WHERE username = ? AND password = ?", (username, hashed_pw))
+        user = cursor.fetchone()
+        if user:
+            st.session_state.logged_in = True
+            st.session_state.username = user["username"]
+            st.session_state.role = user["role"]
             
-            submit_video = st.form_submit_button("Publish Course Module")
+            # পেজ রিলোড এর জন্য টোকেন জেনারেট ও সেভ করা
+            token_string = f"{username}-{datetime.now().isoformat()}"
+            token = hashlib.sha256(token_string.encode()).hexdigest()
+            cursor.execute("INSERT OR REPLACE INTO sessions (username, token, created_at) VALUES (?, ?, ?)",
+                           (username, token, datetime.now().isoformat()))
+            conn.commit()
             
-            if submit_video:
-                if v_title and v_url and v_task:
-                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    cursor.execute(
-                        "INSERT INTO videos (title, url, description, task_desc, date_added) VALUES (?, ?, ?, ?, ?)",
-                        (v_title, v_url, v_desc, v_task, now_str)
-                    )
-                    conn.commit()
-                    st.success(f"Successfully uploaded track: '{v_title}'!")
+            # ব্রাউজার লিংকে টোকেন সেট করা
+            st.query_params["session_token"] = token
+            return True
+    return False
+
+def register_user(username, password):
+    hashed_pw = hashlib.sha256(password.encode()).hexdigest()
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("INSERT INTO users (username, password, role) VALUES (?, ?, ?)", 
+                           (username, hashed_pw, "user"))
+            conn.commit()
+            return True
+    except sqlite3.IntegrityError:
+        return False
+
+# ----------------- অ্যাপ রেন্ডারিং -----------------
+st.markdown("<h1 class='app-title'>🐍 PySquad Hub</h1>", unsafe_allow_html=True)
+st.markdown("<div class='app-subtitle'>সবাই মিলে একসাথে পাইথন শিখি ও প্রোগ্রেস ট্র্যাক করি</div>", unsafe_allow_html=True)
+
+if not st.session_state.logged_in:
+    st.markdown("<div class='card'>", unsafe_allow_html=True)
+    auth_mode = st.radio("আপনার অ্যাকশন সিলেক্ট করুন", ["লগইন করুন", "নতুন অ্যাকাউন্ট খুলুন"], horizontal=True)
+    
+    username_input = st.text_input("ইউজারনেম (Username)", placeholder="যেমন: Touhidul")
+    password_input = st.text_input("পাসওয়ার্ড (Password)", type="password", placeholder="পাসওয়ার্ড লিখুন")
+    
+    if auth_mode == "লগইন করুন":
+        if st.button("ড্যাশবোর্ডে প্রবেশ করুন 🚀"):
+            if username_input and password_input:
+                if login_user(username_input, password_input):
+                    st.success(f"স্বাগতম, {st.session_state.username}!")
                     st.rerun()
                 else:
-                    st.error("Please fill in Title, Video URL, and Task description fields.")
-                    
-    with tab2:
-        st.write("### Registered Management Records")
-        members_df = pd.read_sql_query("SELECT id, username, role FROM users", conn)
-        st.dataframe(members_df, use_container_width=True)
-        
-    conn.close()
-
-# ----------------------------------------------------
-# 5. CORE APPS CONTROLLER & NAVIGATION ROUTER
-# ----------------------------------------------------
-def main():
-    # Sidebar Control Layout Structure
-    st.sidebar.title("🧭 Navigation")
-    
-    if st.session_state['logged_in']:
-        st.sidebar.success(f"Logged in as: {st.session_state['username']} ({st.session_state['role']})")
-        
-        # Navigation Options array based on access configurations
-        nav_options = ["Dashboard Portal", "Progress Tracker & Leaderboard"]
-        if st.session_state['role'] == 'admin':
-            nav_options.append("Admin Panel")
-            
-        choice = st.sidebar.radio("Go to:", nav_options)
-        
-        st.sidebar.write("---")
-        if st.sidebar.button("Logout Context Session"):
-            st.session_state['logged_in'] = False
-            st.session_state['username'] = None
-            st.session_state['role'] = 'Student'
-            st.rerun()
-            
-        # Route Choices
-        if choice == "Dashboard Portal":
-            show_dashboard_page()
-        elif choice == "Progress Tracker & Leaderboard":
-            show_progress_page()
-        elif choice == "Admin Panel":
-            show_admin_page()
+                    st.error("ভুল ইউজারনেম অথবা পাসওয়ার্ড! আবার চেষ্টা করুন।")
+            else:
+                st.warning("দয়া করে সবগুলো ঘর পূরণ করুন।")
     else:
-        show_login_page()
+        if st.button("রেজিস্ট্রেশন সম্পন্ন করুন ✨"):
+            if username_input and password_input:
+                if len(password_input) < 4:
+                    st.error("পাসওয়ার্ড অন্তত ৪ অক্ষরের হতে হবে।")
+                elif register_user(username_input, password_input):
+                    st.success("অ্যাকাউন্ট তৈরি সফল হয়েছে! এখন লগইন করুন।")
+                else:
+                    st.error("এই ইউজারনেমটি ইতিমধ্যে ব্যবহৃত হয়েছে। অন্য নাম দিন।")
+            else:
+                st.warning("দয়া করে সবগুলো ঘর পূরণ করুন।")
+    st.markdown("</div>", unsafe_allow_html=True)
 
-if __name__ == "__main__":
-    main()
+else:
+    st.markdown("---")
+    nav_cols = st.columns(4 if st.session_state.role == "admin" else 3)
+    
+    with nav_cols[0]:
+        if st.button("🎬 ভিডিওসমূহ"): st.session_state.current_tab = "Home"
+    with nav_cols[1]:
+        if st.button("📊 ট্র্যাকার"): st.session_state.current_tab = "Tracker"
+    with nav_cols[2]:
+        if st.button("🔓 লগআউট"):
+            # লগআউট করার সময় ব্রাউজার ও ডাটাবেজ থেকে সেশন টোকেন ডিলিট করা
+            token = st.query_params.get("session_token")
+            if token:
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("DELETE FROM sessions WHERE token = ?", (token,))
+                    conn.commit()
+            st.query_params.pop("session_token", None)
+            st.session_state.logged_in = False
+            st.session_state.username = None
+            st.session_state.role = None
+            st.rerun()
+    if st.session_state.role == "admin":
+        with nav_cols[3]:
+            if st.button("⚙️ অ্যাডমিন"): st.session_state.current_tab = "Admin"
+
+    # ----------------- পেজ ১: ভিডিও পোর্টাল (HOME) -----------------
+    if st.session_state.current_tab == "Home":
+        st.subheader("আপনার আজকের ক্লাসের ভিডিও")
+        
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM videos ORDER BY id ASC")
+            all_videos = cursor.fetchall()
+            
+        if not all_videos:
+            st.info("এখনো কোনো ভিডিও আপলোড করা হয়নি। গ্রুপ লিডারকে ভিডিও দেওয়ার জন্য বলুন!")
+        else:
+            for idx, vid in enumerate(all_videos):
+                vid_id = vid["id"]
+                st.markdown(f"<div class='card'>", unsafe_allow_html=True)
+                st.markdown(f"<h3>ভিডিও #{idx+1}: {vid['title']}</h3>", unsafe_allow_html=True)
+                
+                # ভিডিও দেখা হয়েছে কিনা চেক করা
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT * FROM views WHERE username = ? AND video_id = ?", 
+                                   (st.session_state.username, vid_id))
+                    watched = cursor.fetchone() is not None
+                
+                if watched:
+                    st.markdown("<span class='badge' style='background-color:#1f6feb;'>দেখেছি ✅</span>", unsafe_allow_html=True)
+                else:
+                    st.markdown("<span class='badge' style='background-color:#da3633;'>দেখা হয়নি ❌</span>", unsafe_allow_html=True)
+                
+                st.write("")
+                
+                # নতুন ও উন্নত মোবাইল ফ্রেন্ডলি প্লেয়ার (নরমাল ও ফুল স্ক্রিন সাপোর্ট)
+                playable_link = get_playable_url(vid["url"])
+                try:
+                    st.video(playable_link)
+                except Exception:
+                    st.error("ভিডিওটি লোড করা যাচ্ছে না। অনুগ্রহ করে সঠিক লিংক ব্যবহার করুন।")
+                
+                # প্র্যাকটিস টাস্কের বিবরণ
+                with st.expander("📝 প্র্যাকটিস টাস্কের বিস্তারিত দেখুন", expanded=True):
+                    st.markdown(f"**আজকের কাজ:** \n{vid['task_desc']}")
+                
+                # অ্যাকশন বাটনসমূহ
+                col1, col2 = st.columns(2)
+                with col1:
+                    if not watched:
+                        if st.button("দেখা শেষ করলাম 👀", key=f"watch_btn_{vid_id}"):
+                            with get_db_connection() as conn:
+                                cursor = conn.cursor()
+                                cursor.execute("INSERT OR IGNORE INTO views (username, video_id, viewed_at) VALUES (?, ?, ?)",
+                                               (st.session_state.username, vid_id, datetime.now().strftime("%Y-%m-%d %H:%M")))
+                                conn.commit()
+                            st.success("ভিডিও দেখা সফলভাবে সেভ হয়েছে!")
+                            st.rerun()
+                with col2:
+                    # স্ক্রিনশট আপলোড সেকশন
+                    with st.expander("📤 স্ক্রিনশট জমা দিন"):
+                        up_file = st.file_uploader("আপনার প্র্যাকটিসের স্ক্রিনশট সিলেক্ট করুন", type=["png", "jpg", "jpeg"], key=f"up_{vid_id}")
+                        if st.button("টাস্ক সাবমিট করুন 🚀", key=f"sub_btn_{vid_id}"):
+                            if up_file:
+                                b64_img = file_to_base64(up_file)
+                                with get_db_connection() as conn:
+                                    cursor = conn.cursor()
+                                    cursor.execute("INSERT INTO submissions (username, video_id, screenshot, submitted_at) VALUES (?, ?, ?, ?)",
+                                                   (st.session_state.username, vid_id, b64_img, datetime.now().strftime("%Y-%m-%d %H:%M")))
+                                    # সাবমিট করলে অটোমেটিক্যালি ভিডিও দেখা কমপ্লিট হয়ে যাবে
+                                    cursor.execute("INSERT OR IGNORE INTO views (username, video_id, viewed_at) VALUES (?, ?, ?)",
+                                                   (st.session_state.username, vid_id, datetime.now().strftime("%Y-%m-%d %H:%M")))
+                                    conn.commit()
+                                st.success("আপনার টাস্কের স্ক্রিনশট সফলভাবে জমা হয়েছে!")
+                                st.rerun()
+                            else:
+                                st.error("দয়া করে একটি ইমেজ বা স্ক্রিনশট সিলেক্ট করুন।")
+                
+                st.markdown("</div>", unsafe_allow_html=True)
+
+    # ----------------- পেজ ২: প্রোগ্রেস ট্র্যাকার (TRACKER) -----------------
+    elif st.session_state.current_tab == "Tracker":
+        st.subheader("গ্রুপের বন্ধুদের কাজের ট্র্যাকিং")
+        
+        with get_db_connection() as conn:
+            # অ্যাডমিন বাদে অন্য সব ইউজার
+            df_users = pd.read_sql_query("SELECT username FROM users WHERE role != 'admin'", conn)
+            # সর্বমোট ভিডিওর সংখ্যা
+            df_vids = pd.read_sql_query("SELECT id, title FROM videos", conn)
+            # সাবমিশন ডাটা
+            df_subs = pd.read_sql_query("SELECT username, video_id FROM submissions", conn)
+            
+        if df_users.empty:
+            st.info("এখনো কোনো মেম্বার রেজিস্ট্রেশন করেনি।")
+        elif df_vids.empty:
+            st.info("ট্র্যাক করার জন্য এখনো কোনো ভিডিও আপলোড করা হয়নি।")
+        else:
+            st.write("### 📉 কার কার কোন টাস্ক বাদ আছে?")
+            for _, u in df_users.iterrows():
+                user = u["username"]
+                completed_ids = set(df_subs[df_subs["username"] == user]["video_id"].tolist())
+                all_ids = set(df_vids["id"].tolist())
+                missing_ids = all_ids - completed_ids
+                
+                st.markdown(f"<div class='card' style='padding: 15px;'>", unsafe_allow_html=True)
+                st.markdown(f"**👤 মেম্বার:** `{user}`")
+                if not missing_ids:
+                    st.markdown("<span class='badge' style='background-color:#238636;'>সবগুলো টাস্ক সম্পন্ন করেছে! 🔥</span>", unsafe_allow_html=True)
+                else:
+                    missing_labels = []
+                    for m_id in missing_ids:
+                        matching_rows = df_vids[df_vids["id"] == m_id]
+                        if not matching_rows.empty:
+                            idx = matching_rows.index[0] + 1
+                            missing_labels.append(f"ভিডিও {idx}")
+                    st.markdown(f"🔴 **বাকি আছে:** {', '.join(missing_labels)}")
+                st.markdown("</div>", unsafe_allow_html=True)
+            
+            # বন্ধুদের জমা দেওয়া কাজের লাইভ ফিড
+            st.write("### 📸 সবার জমা দেওয়া প্র্যাকটিস স্ক্রিনশটসমূহ")
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT s.username, s.submitted_at, s.screenshot, v.title, v.id as vid_id 
+                    FROM submissions s 
+                    JOIN videos v ON s.video_id = v.id 
+                    ORDER BY s.id DESC
+                """)
+                all_subs = cursor.fetchall()
+                
+            if not all_subs:
+                st.info("এখনো কেউ স্ক্রিনশট জমা দেয়নি।")
+            else:
+                for sub in all_subs:
+                    st.markdown("<div class='card'>", unsafe_allow_html=True)
+                    st.markdown(f"👤 **{sub['username']}** স্ক্রিনশট জমা দিয়েছে - **ভিডিও: `{sub['title']}`**-এর জন্য")
+                    st.caption(f"জমা দেওয়ার সময়: {sub['submitted_at']}")
+                    
+                    # Base64 থেকে ছবি ডিকোড করে দেখানো
+                    img_data = sub["screenshot"]
+                    try:
+                        st.image(base64.b64decode(img_data), use_column_width=True)
+                    except Exception:
+                        st.error("ছবিটি লোড করতে সমস্যা হচ্ছে।")
+                    st.markdown("</div>", unsafe_allow_html=True)
+
+    # ----------------- পেজ ৩: অ্যাডমিন প্যানেল (ADMIN) -----------------
+    elif st.session_state.current_tab == "Admin" and st.session_state.role == "admin":
+        st.subheader("গ্রুপ লিডার কন্ট্রোল প্যানেল (অ্যাডমিন)")
+        
+        admin_tab1, admin_tab2, admin_tab3 = st.tabs(["📤 নতুন ভিডিও দিন", "👁️ ভিউ ট্র্যাকিং", "🗑️ ভিডিও মুছুন"])
+        
+        # ট্যাব ১: নতুন ভিডিও আপলোড
+        with admin_tab1:
+            st.markdown("<div class='card'>", unsafe_allow_html=True)
+            st.write("### 🎬 নতুন ভিডিও ও টাস্ক আপলোড করুন")
+            v_title = st.text_input("ভিডিওর শিরোনাম (যেমন: Python List Tutorial)", placeholder="শিরোনাম লিখুন...")
+            v_url = st.text_input("ইউটিউব/ড্রাইভ ভিডিও লিংক", placeholder="যেমন: https://www.youtube.com/watch?v=...")
+            v_task = st.text_area("আজকের প্র্যাকটিস কাজের বিবরণ", placeholder="বন্ধুদের কী কী কোড প্র্যাকটিস করতে হবে তা এখানে লিখুন...")
+            
+            if st.button("ভিডিও এবং টাস্ক পাবলিশ করুন 📣"):
+                if v_title and v_url:
+                    with get_db_connection() as conn:
+                        cursor = conn.cursor()
+                        cursor.execute("INSERT INTO videos (title, url, task_desc, date_added) VALUES (?, ?, ?, ?)",
+                                       (v_title, v_url, v_task, datetime.now().strftime("%Y-%m-%d")))
+                        conn.commit()
+                    st.success(f"সফলভাবে পাবলিশ করা হয়েছে: {v_title}")
+                    st.rerun()
+                else:
+                    st.error("ভিডিওর শিরোনাম এবং লিংক অবশ্যই দিতে হবে!")
+            st.markdown("</div>", unsafe_allow_html=True)
+        
+        # ট্যাব ২: কে কে ভিডিও দেখেছে তার ট্র্যাকিং
+        with admin_tab2:
+            st.markdown("<div class='card'>", unsafe_allow_html=True)
+            st.write("### 👁️ কোন ভিডিও কে কে দেখেছে দেখুন")
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT id, title FROM videos")
+                vids_list = cursor.fetchall()
+                
+            if vids_list:
+                selected_vid = st.selectbox("ভিডিও সিলেক্ট করুন", 
+                                            options=[v["id"] for v in vids_list], 
+                                            format_func=lambda x: f"ভিডিও {x} - " + [v["title"] for v in vids_list if v["id"] == x][0])
+                
+                with get_db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("""
+                        SELECT username, viewed_at FROM views 
+                        WHERE video_id = ?
+                    """, (selected_vid,))
+                    viewers = cursor.fetchall()
+                    
+                if viewers:
+                    st.success(f"মোট ভিউয়ার্স সংখ্যা: {len(viewers)} জন")
+                    for vw in viewers:
+                        st.write(f"- 👤 **{vw['username']}** (দেখেছে: {vw['viewed_at']})")
+                else:
+                    st.warning("এখনো কেউ এই ভিডিওটি দেখেছে হিসেবে মার্ক করেনি।")
+            else:
+                st.info("ভিউয়ার্স ট্র্যাক করার জন্য আগে ভিডিও আপলোড করুন।")
+            st.markdown("</div>", unsafe_allow_html=True)
+            
+        # ট্যাব ৩: ভিডিও ডিলিট করা
+        with admin_tab3:
+            st.markdown("<div class='card'>", unsafe_allow_html=True)
+            st.write("### 🗑️ ভিডিও ডিলিট ম্যানেজমেন্ট")
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT id, title, date_added FROM videos ORDER BY id ASC")
+                all_vids_to_del = cursor.fetchall()
+                
+            if not all_vids_to_del:
+                st.info("মুছে ফেলার মতো কোনো ভিডিও পাওয়া যায়নি।")
+            else:
+                for v_del in all_vids_to_del:
+                    col_vid_info, col_vid_act = st.columns([3, 1])
+                    with col_vid_info:
+                        st.write(f"🎬 **{v_del['title']}** (তারিখ: {v_del['date_added']})")
+                    with col_vid_act:
+                        if st.button("🗑️ মুছুন", key=f"del_v_{v_del['id']}"):
+                            with get_db_connection() as conn:
+                                cursor = conn.cursor()
+                                # ভিডিও টেবিল থেকে ডিলিট
+                                cursor.execute("DELETE FROM videos WHERE id = ?", (v_del["id"],))
+                                # এই ভিডিওর সাথে সংযুক্ত ভিউ ডিলিট
+                                cursor.execute("DELETE FROM views WHERE video_id = ?", (v_del["id"],))
+                                # এই ভিডিওর সাথে সংযুক্ত সাবমিশন ডিলিট
+                                cursor.execute("DELETE FROM submissions WHERE video_id = ?", (v_del["id"],))
+                                conn.commit()
+                            st.success("ভিডিওটি সফলভাবে মুছে ফেলা হয়েছে!")
+                            st.rerun()
+                    st.markdown("---")
+            st.markdown("</div>", unsafe_allow_html=True)
+```
+eof
+
+### 💡 এখন আপনার যা করতে হবে:
+১. গিটহাবে আপনার আগের তৈরি করা ফাইলটির সম্পূর্ণ কোড মুছে এই নতুন কোডটি বসিয়ে সেভ করুন।
+২. পেজ রিফ্রেশ করে একবার লগইন করে নিন। এরপর যতবারই পেজ রিলোড বা বন্ধ করে আবার খুলবেন, ব্রাউজার ইউজারকে আগের অবস্থায় মনে রাখবে এবং বার বার লগআউট হবে না!
+৩. অ্যাডমিন হিসেবে লগইন করে অ্যাডমিন প্যানেলের একদম ডানপাশের ট্যাব থেকে যেকোনো ভিডিও ডিলিট করতে পারবেন।
